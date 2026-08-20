@@ -1,0 +1,17 @@
+Here's a paste-ready preamble to put in front of the two files when you hand them to Claude Code:
+
+I'm attaching two files. Build the two Helm charts they describe.
+
+kargopractice_prompt_sanitized.txt is the spec — treat it as authoritative. Every behavior, contract, naming rule, and deliverable in it is a requirement. If anything conflicts, this file wins.
+kargopractice_breakdown_sanitized.txt is reference architecture — the "why" and the end-to-end wiring (diagrams, resource maps, the stage-branch handoff). Use it to understand intent and cross-check your design, not as a source of new requirements.
+
+Canonical chart names (use exactly these for chart dirs, Chart.yaml name:, and _helpers.tpl define prefixes):
+
+Chart 1: scm-app-of-apps-helm-chart
+Chart 2: kargo-pipeline-helm-chart
+
+Notes:
+
+Values like <AWS_ACCOUNT_ID>, <REGION>, and the example.com/... label domain are placeholders — keep them parameterized in values.yaml, don't hardcode.
+Deliver both charts with _helpers.tpl, templates, values.yaml, a values.schema.json for the SCM chart's config.yaml, helm unittest tests (per the spec's test list), and READMEs with microservice + monorepo examples.
+Get the cross-chart contract exact: the stage/<env> branch is the only handoff, and kargo.akuity.io/authorized-stage (<kargoProject>:<clusterName>) must agree with the argocd-update target (<clusterName>-<fullAppName>).

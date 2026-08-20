@@ -1,0 +1,169 @@
+# Task: Recreate the "SCM + Kargo" GitOps deployment/promotion workflow from scratch
+
+Build two Helm charts that together implement a monorepo-capable GitOps
+deploy + promotion system on top of Argo CD (with the ApplicationSet controller)
+and Kargo. Reference architecture: the platform ADR "Kargo Monorepos".
+Deliver working charts + `helm unittest` tests. Do not invent new patterns where
+a documented contract exists below.
+
+## Runtime assumptions (do not re-solve these)
+- A control-plane / "tools" cluster runs Argo CD, the ApplicationSet controller,
+  and Kargo. Kargo Projects/Stages/Warehouses live here; workloads run on target
+  clusters.
+- Target clusters are registered as Argo CD **cluster Secrets** carrying:
+  - labels: `argocd.argoproj.io/secret-type: cluster`,
+    `example.com/environment` (dev|stg|prd|...),
+    `example.com/project`, `example.com/cluster-traffic-status`
+    (active|inactive), `example.com/canary-wave` (optional).
+  - annotations: `awsAccountID`, `example.com/region`,
+    `example.com/infisical-identity-id`, `example.com/infisical-env-slug`.
+  - top-level `.server` = the cluster API endpoint.
+- A GitHub App credentials Secret exists on the control plane for opening PRs.
+- A render-target application chart already exists (call it `app-platform-chart`).
+  Kargo helm-templates THIS chart; it is not part of this task.
+- Images live in ECR under a known base, e.g. `ACCOUNT.dkr.ecr.REGION.amazonaws.com/<name>`.
+
+## Chart 1: `scm-app-of-apps-helm-chart` (repo-facing bootstrap)
+Purpose: read a repo's `values/config.yaml` and generate all Argo CD + Kargo
+plumbing for that repo.
+
+Inputs:
+- INJECTED by the outer discovery ApplicationSet (NOT authored by repo owners):
+  `git.name`, `git.url`, `argocd.clusterName`, `argocd.namespace`, and the
+  effective cluster list/metadata via cluster generators.
+- AUTHORED by repo owners in `values/config.yaml`: `apps[]`, `environments[]`,
+  `stages{}`, `projects[]`, `features{}`, `apiVersion.promotions`.
+
+Behaviors:
+1. **App normalization helper.** If top-level `apps:` key is PRESENT (even empty
+   list) → multi-app/monorepo mode; iterate it. If ABSENT → legacy single
+   microservice inferred from `git.name`. An explicit empty list must yield zero
+   apps (used to bootstrap discovery before a repo owns workloads). Note a Go
+   template `if .Values.apps` cannot distinguish empty-list from absent — use
+   `hasKey`.
+2. **AppProject** (feature-flagged): allow-list `git.url`, the kargo chart repo,
+   and the app-platform-chart repo as sources; restrict destinations to each
+   app's namespace (+ `{git.name}*` wildcard) on `name: '*'`; lock
+   `clusterResourceWhitelist` to `Namespace` + Kargo `Project`, with opt-in
+   `additionalAllowedClusterResources` and `additionalAllowedNamespaces`.
+3. **Workload ApplicationSets** — one Application per app × environment × cluster:
+   - Select clusters via a cluster generator matching the environment label,
+     `cluster-traffic-status` (iterate both active+inactive), and project label
+     (skip project filter when `projects` contains `all` or a custom
+     clusterSelector is set).
+   - `source.repoURL = git.url`, `targetRevision = stage/<env>`, `path: .`,
+     `directory.recurse: true`, and `directory.include` matching
+     `{manifests.yaml, <app>.<cluster>.manifest.yaml, <app>/<cluster>.manifest.yaml}`
+     (support all three during migration).
+   - Set annotation `kargo.akuity.io/authorized-stage: '<kargoProject>:<clusterName>'`.
+   - Support an optional **RollingSync** mode: if any app sets an unquoted
+     integer `installWave`, switch the repo to one ApplicationSet per env whose
+     RollingSync steps select on a `example.com/install-wave` label,
+     ascending numeric (pad the sort key internally; wave `0` valid for CRDs;
+     absent → `99`). Support per-app `serverSideApply` via `templatePatch`.
+4. **Kargo ApplicationSet** — one Application per app (feature-flagged) that
+   installs Chart 2 on the control-plane cluster. Pass through, as inline helm
+   values: the app entry, the full cluster list (name, address from `.server`,
+   environment, wave, project, traffic status, awsAccountId, region, infisical
+   fields — all read from the cluster secret via the cluster generator),
+   `git.{name,url}`, and `kargo.project.name`, `kargo.docker.url`.
+
+Naming helpers (critical):
+- `fullAppName`: multi-app default `{git.name}-{app}`; single-app `{app}`.
+  If `features.disableRepoNamePrefix: true`, drop the prefix for the WORKLOAD
+  Application/namespace only.
+- `kargoProject`: ALWAYS `{git.name}-{app}` for multi-app (single-app: `{git.name}`).
+  Never follows `disableRepoNamePrefix` — Kargo projects must stay globally
+  unique on the shared cluster, and the `authorized-stage` annotation references
+  THIS, not `fullAppName`.
+- `appNamespace`: explicit `app.namespace` wins; else `{git.name}` default,
+  or `{app}` when `disableRepoNamePrefix`.
+- Respect the 63-char Kubernetes name limit (trunc + trimSuffix "-").
+
+## Chart 2: `kargo-pipeline-helm-chart` (promotion-facing)
+Purpose: for ONE app, create the Kargo CRs that watch inputs, render manifests
+into the stage branch, and sync Argo CD. Gate everything on
+`apiVersion.promotions == v1` (leave a v0 path stubbed/legacy).
+
+Resources:
+1. **Project + ProjectConfig**: promotion policies per env stage, `<env>-pr`
+   stage, and one per cluster stage (autoPromotion for cluster stages).
+2. **Warehouses** (freight sources), chosen by app type:
+   - docker app: `platform-chart` (git subscription to app-platform-chart) +
+     `docker` (image subscription, SemVer, allow `^\d+\.\d+\.\d+$`, ignore
+     pre-release).
+   - chart app: `app-chart` (chart subscription; handle OCI vs classic HTTP repo
+     — OCI joins repoURL+name and omits `name`).
+   - git-wrapper app: `app-chart` (git subscription to `apps/<app>` path).
+   - Always: `values-common` (watches `values/common.values.yaml` [+ per-app])
+     and `values-<env>` per environment (watches `values/<envFile>` [+ per-app]).
+3. **Env Stages** (`<env>`): declare stage `vars` (appName, releaseName,
+   namespaces, repo/branch/path vars, image/chart vars by type, prep/live branch
+   names), request freight from the chart + values warehouses (source `direct`
+   for the first env, else upstream cluster stages), promotionTemplate runs the
+   `<env>-env-promote` PromotionTask.
+4. **PR Stages** (`<env>-pr`): request freight from the env stage with
+   `MatchUpstream`; run `<env>-pr-promote` (auto-merge if configured, else wait
+   for human merge).
+5. **Cluster Stages** (one per cluster in env): optional canary wave ordering
+   (previous wave becomes freight source; multi-source uses
+   `availabilityStrategy: All` + `NewestFreight`); optional verification block
+   (AnalysisTemplate gate); run `<env>-<cluster>-cluster-promote`.
+6. **PromotionTasks**:
+   - `<env>-env-promote`: clear freight metadata → git-clone values(src)+live →
+     clone/download chart by freight commit → clear this app's prior output
+     (scoped to `<app>`, tolerate missing) → **helm-template per cluster** with
+     the layered values files (see order below), `releaseName`, `namespace`,
+     and `setValues` (git.name, image repo/tag OR chart version, cluster.* fields,
+     plus per-app `${cluster.*}` placeholder substitution) → write
+     `out/<app>/<cluster>.manifest.yaml` → compose commit/PR messages →
+     git-commit → git-push to `prep/<env>/<app>` (force) → git-open-pr into
+     `stage/<env>` → record `renderedManifestCommit`/`pullRequestID`/`noCommit`
+     freight metadata (handle the "no new commit" case).
+   - `<env>-pr-promote`: auto-merge (`git-merge-pr`, retry on transient) or
+     `git-wait-for-pr` (no timeout; humans may take hours), keyed on stage
+     metadata `lastPullRequestID`.
+   - `<env>-<cluster>-cluster-promote`: `argocd-update` syncing the exact
+     workload Application `<cluster>-<fullAppName>` (retry, 15m timeout).
+
+Values layering (highest priority first):
+```
+values/<app>/<region>.values.yaml
+values/<app>/<env>.values.yaml
+values/<app>/common.values.yaml
+values/<region>.values.yaml
+values/<env>.values.yaml
+values/common.values.yaml
+```
+(In the render step this is expressed as an ordered `valuesFiles` list with
+`ignoreMissingValueFiles: true`; render offline with per-cluster `kubeVersion`.)
+
+## Cross-chart contract (the coupling — get this exact)
+- The workload ApplicationSet reads `stage/<env>`; the Kargo PromotionTask writes
+  `stage/<env>`. The stage branch is the ONLY handoff.
+- Manifests are file-namespaced `<app>/<cluster>.manifest.yaml`; each Application
+  includes only its own file.
+- `kargo.akuity.io/authorized-stage` on the Application must equal
+  `<kargoProject>:<clusterName>`, and `argocd-update` targets
+  `<clusterName>-<fullAppName>`. These must agree or promotion is rejected.
+
+## Repo layout the charts consume
+```
+main branch:  values/config.yaml, values/{common,dev,stg,prd}.values.yaml,
+              values/<app>/{config,common,dev,stg,prd}.values.yaml
+stage/<env>:  <app>/<cluster>.manifest.yaml   (hydrated, per app+cluster)
+prep/<env>/<app>: staging branch for the render PR
+```
+
+## Deliverables
+- Both charts with `_helpers.tpl`, templates above, `values.yaml` defaults,
+  and a `values.schema.json` for the SCM chart's `config.yaml`.
+- `helm unittest` tests covering: app normalization (absent vs empty `apps`),
+  install-wave sort (incl. wave 0 and 10-before-2), prefix vs no-prefix naming,
+  authorized-stage/argocd-update agreement, and warehouse selection per app type.
+- READMEs with microservice + monorepo examples.
+
+## Open question to resolve (from the ADR)
+Stage-branch manifests are NOT garbage-collected when an app/cluster is removed.
+Propose a cleanup mechanism (post-delete sync hook, Application finalizer that
+opens a pruning PR, or a scheduled workflow) and note the tradeoff.

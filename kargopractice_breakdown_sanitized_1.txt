@@ -1,0 +1,299 @@
+Updated todo list
+
+I’ll trace the two Helm charts from their values and templates, then pull in the ADR context so the explanation lines up with the intended architecture instead of just the YAML shape. I’ll keep this read-only and focus on the wiring path first.
+
+
+
+I’m going to fetch the Confluence page by its page ID and, in parallel, read the chart entry points and template names. That should give us the ADR “why” plus the concrete repo “how.”
+
+Read 
+
+Read 
+
+Searched for files matching `scm-app-of-apps-helm-chart` · `templates/*`, 6 matches
+
+Searched for files matching `kargo-pipeline-helm-chart` · `templates/*`, 13 matches
+
+Ran Retrieve Confluence page 
+Completed with input: {
+  "cloudId": "https://example.atlassian.net",
+  "pageId": "<PAGE_ID>",
+  "contentFormat": "markdown"
+}
+
+I’ve got the page and the template map. The rough hypothesis is: `scm-app-of-apps-helm-chart` creates Argo CD/ApplicationSet objects that decide which app charts exist per repo/cluster, while `kargo-pipeline-helm-chart` creates the Kargo project, warehouses, stages, and promotion tasks that move versions through those app targets. Next I’m reading the specific templates that prove or disprove that.
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+The first reads confirmed the main connection: the SCM chart renders two families of ApplicationSets, one for deployed apps and one for the Kargo control-plane app. I’m narrowing into the helper logic and Kargo v1 templates now, because that’s where monorepo naming and promotion shape are decided.
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+The helper read explains an important detail: app names and Kargo project names intentionally diverge in one mode. Workload Application names may drop the repo prefix, but Kargo projects stay repo-prefixed so authorization stays unique on the shared Kargo cluster.
+
+I’m going to extract the ADR body more cleanly and read the promotion tasks, because those tasks are the actual “move this version forward” recipe Kargo runs.
+
+Read , lines 1 to 420
+
+Read 
+
+Read 
+
+Read 
+
+Read 
+
+The promotion task is the operational heart: Kargo renders Helm output into `stage/<env>` branches, opens PRs, then later applies the rendered manifest commit to cluster stages through Argo CD authorization. I’m checking examples next so the explanation can use a real config shape instead of a made-up one.
+
+Searched for files matching `scm-app-of-apps-helm-chart` · `examples/**/*`, 38 matches
+
+Searched for regex `layout: monorepo|apps:|apiVersion:|promotions: v1|enableKargoValues|disableRepoNamePrefix|installWave` (`**/values*.yaml`), 7 results
+
+Searched for regex `scm-app-of-apps-helm-chart|kargo-pipeline-helm-chart|kargo|stage/|values/config.yaml|monorepo` (`**/*.md`), 199 results
+
+There’s also a repo-level README in `argo-system-deployments` that describes this exact SCM/Kargo migration path. I’m reading that and the monorepo example so I can tie the general chart behavior back to the specific platform migration language.
+
+Read , lines 421 to 475
+
+Read , lines 1 to 140
+
+Read , lines 1 to 220
+
+Read 
+
+Read 
+
+I’ve got enough to explain the end-to-end shape now. I’m grabbing a few exact anchors so the final walkthrough can point you to the repo surfaces that matter, not just describe them abstractly.
+
+Searched for regex `GitHub repo \(topic: platform-system\)|scm-app-of-apps-helm-chart|Kargo renders, ArgoCD deploys|values/config.yaml is the single source of truth|Kargo project names stay prefixed` (`argo-system-deployments` · `README.md`), 5 results
+
+Searched for regex `define "scm-app-of-apps-helm-chart.normalizeApps"|define "scm-app-of-apps-helm-chart.fullAppName"|define "scm-app-of-apps-helm-chart.kargoProject"|define "scm-app-of-apps-helm-chart.appNamespace"` (`scm-app-of-apps-helm-chart` · `templates/_helpers.tpl`), 4 results
+
+Searched for regex `kind: ApplicationSet|name: \{\{ \$app.name \}\}-kargo|repoURL: \{\{ \$\.Values.kargo.chart \}\}|clusters:|kargo:|project:|docker:` (`scm-app-of-apps-helm-chart` · `templates/kargo-appset.yaml`), 11 results
+
+Searched for regex `kind: ApplicationSet|targetRevision: 'stage/|targetRevision: "stage/|kargo.akuity.io/authorized-stage|include: "\{manifests.yaml|RollingSync|install-wave` (`scm-app-of-apps-helm-chart` · `templates/microservice-argocd-appset.yaml`), 14 results
+
+Searched for regex `kind: Warehouse|name: platform-chart|name: docker|name: app-chart|name: values-common|name: values-|includePaths:` (`kargo-pipeline-helm-chart` · `templates/v1-warehouses.yaml`), 16 results
+
+Searched for regex `kind: Stage|name: \{\{ \$env \}\}|name: \{\{ \$cluster.name \}\}|requestedFreight|promotionTemplate|name: \{\{ printf|verification:` (`kargo-pipeline-helm-chart` · `templates/v1-stages-*.yaml`), 17 results
+
+Searched for regex `uses: git-clone|uses: helm-template|uses: git-open-pr|uses: git-merge-pr|uses: git-wait-for-pr|uses: argocd-update|outPath: .*manifest.yaml|targetBranch:` (`kargo-pipeline-helm-chart` · `templates/v1-promotionTasks.yaml`), 12 results
+
+Searched for regex `apiVersion:|promotions: v1|apps:|image:|features:|disableRepoNamePrefix|environments:` (`scm-app-of-apps-helm-chart` · `examples/monorepo/values/config.yaml`), 10 results
+
+No matches found. Your search pattern might be excluded completely by either the search.exclude settings or .*ignore files.
+If you believe that it should have results, you can check into the .*ignore files and the exclude setting (here are some excluded patterns for reference:[**/node_modules,**/bower_components,**/*.code-search]).
+Then if you want to include those files you can call the tool again by setting "includeIgnoredFiles" to true.
+
+The ADR fetch came through, but its body is stored as one long JSON line, so normal line-based reading truncated the most useful middle. I’m extracting just the page body through `jq` to avoid losing the proposal details.
+
+Ran terminal command:  jq -r '.content.nodes[0].body' '<LOCAL_PATH>/content.json' | sed -n '1,220p'
+
+The big idea: **`scm-app-of-apps-helm-chart` decides what should exist for a repo, and `kargo-pipeline-helm-chart` decides how each app gets promoted.** The SCM chart is the “factory wiring”: it reads `values/config.yaml`, creates Argo CD project/application plumbing, and installs one Kargo pipeline per app. The Kargo chart is the “assembly line”: it watches inputs like image tags, chart commits, and values files, renders manifests, opens or waits on PRs into `stage/<env>`, then tells Argo CD to sync the right Application.
+
+**Meet The Players**
+
+| Player | What it really is | Plain-English role |
+|---|---|---|
+| GitHub topic | Repo label like `platform-managed` or system-specific discovery topic | Tells platform discovery “this repo should be managed” |
+| `values/config.yaml` | App-owned deployment config | The source of truth for apps, envs, Kargo settings, namespaces, images |
+| scm-app-of-apps-helm-chart/templates/_helpers.tpl | Helm helper logic | Normalizes microservice vs multi-app repo behavior |
+| scm-app-of-apps-helm-chart/templates/microservice-argocd-appset.yaml | Argo CD ApplicationSet template | Creates workload Applications per app, environment, and cluster |
+| scm-app-of-apps-helm-chart/templates/kargo-appset.yaml | Argo CD ApplicationSet template | Installs the Kargo chart once per app |
+| kargo-pipeline-helm-chart/templates/v1-warehouses.yaml | Kargo Warehouses | Watch inputs: images, charts, app git paths, values files |
+| kargo-pipeline-helm-chart/templates/v1-stages-env.yaml | Kargo environment Stages | Render manifests for `dev`, `stg`, `prd` |
+| kargo-pipeline-helm-chart/templates/v1-stages-pr.yaml | Kargo PR Stages | Merge or wait for the manifest PR |
+| kargo-pipeline-helm-chart/templates/v1-stages-cluster.yaml | Kargo cluster Stages | Sync the rendered manifest to each target cluster |
+
+**Concrete Story: A Monorepo With `app-alice` And `app-bob`**
+
+The ADR says the goal was to take a repo with multiple child apps and keep the existing microservice promotion pattern as much as possible. Its proposed shape was:
+
+```yaml
+repo:
+  layout: monorepo
+  monorepo:
+    apps:
+      - app-alice
+      - app-bob
+```
+
+The current repo implementation evolved from that. It now primarily detects monorepo mode by the presence of top-level `apps:` in `values/config.yaml`, as shown in scm-app-of-apps-helm-chart/examples/monorepo/values/config.yaml:
+
+```yaml
+apiVersion:
+  promotions: v1
+
+apps:
+  - name: app-alice
+    image: <AWS_ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/app-alice
+
+  - name: app-bob
+    image: <AWS_ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/app-bob
+```
+
+For each app, the SCM chart creates:
+
+| For `app-alice` | What gets created |
+|---|---|
+| Workload Argo CD Applications | One per matching cluster and environment |
+| Kargo Application | Installs `kargo-pipeline-helm-chart` for `app-alice` |
+| Kargo Project | Usually `{repoName}-home` |
+| Kargo Warehouses | Watch `app-alice` image, values files, chart/git inputs |
+| Kargo Stages | `dev`, `dev-pr`, cluster stages, then `stg`, `stg-pr`, etc. |
+| Stage branch output | Rendered files under `stage/<env>` |
+
+Same thing happens independently for `app-bob`. Promoting `app-alice` does not promote `app-bob`.
+
+**How The Wiring Flows**
+
+```mermaid
+flowchart TD
+  A[GitHub repo has platform discovery topic] --> B[Parent Argo CD Application]
+  B --> C[Render scm-app-of-apps-helm-chart with values/config.yaml]
+
+  C --> D[AppProject]
+  C --> E[Workload ApplicationSets]
+  C --> F[Kargo ApplicationSet per app]
+
+  F --> G[Render kargo-pipeline-helm-chart]
+  G --> H[Kargo Project]
+  G --> I[Warehouses]
+  G --> J[Environment Stages]
+  G --> K[PR Stages]
+  G --> L[Cluster Stages]
+
+  I --> J
+  J --> M[Render manifests into stage/env branch]
+  M --> K
+  K --> L
+  L --> N[argocd-update]
+  N --> E
+  E --> O[Target cluster workload]
+```
+
+The most important connection is this:
+
+| SCM side | Kargo side |
+|---|---|
+| Workload ApplicationSet points Argo CD at `targetRevision: stage/<env>` in microservice-argocd-appset.yaml | Kargo PromotionTask renders manifests and commits them to `stage/<env>` in v1-promotionTasks.yaml |
+| ApplicationSet only includes the manifest file for that app and cluster in microservice-argocd-appset.yaml | Kargo writes app/cluster-specific output like `<app>/<cluster>.manifest.yaml` in v1-promotionTasks.yaml |
+| Application has `kargo.akuity.io/authorized-stage` in microservice-argocd-appset.yaml | Kargo uses `argocd-update` to sync only the authorized Application in v1-promotionTasks.yaml |
+
+**What The SCM Chart Does**
+
+The SCM chart is repo-facing. It takes injected repo metadata like `git.name`, `git.url`, cluster metadata, plus the repo’s `values/config.yaml`.
+
+It renders three key things:
+
+1. `AppProject`, from argocd-project.yaml, which allow-lists source repos, target namespaces, and permitted resource kinds.
+
+2. Workload `ApplicationSet`s, from microservice-argocd-appset.yaml. These select clusters by labels like environment, project, and traffic status, then create Argo CD Applications that deploy from `stage/dev`, `stage/stg`, or `stage/prd`.
+
+3. Kargo `ApplicationSet`s, from kargo-appset.yaml. This installs `kargo-pipeline-helm-chart` into the tools/control-plane cluster and passes it:
+   - the app name
+   - repo URL
+   - Docker image URL
+   - Kargo project name
+   - cluster list and cluster metadata
+   - app-specific config files, if present
+
+**What The Kargo Chart Does**
+
+The Kargo chart is promotion-facing. It creates Kargo CRs:
+
+| Kargo resource | Where | Role |
+|---|---|---|
+| `Project` / `ProjectConfig` | kargo-project.yaml | Owns the app’s promotion policy |
+| `Warehouse` | v1-warehouses.yaml | Watches new freight: image tags, chart commits, values commits |
+| Environment `Stage` | v1-stages-env.yaml | Renders manifests into a prep branch and opens PR |
+| PR `Stage` | v1-stages-pr.yaml | Merges automatically or waits for a human |
+| Cluster `Stage` | v1-stages-cluster.yaml | Syncs the Argo CD Application for a specific cluster |
+
+The promotion task flow is:
+
+1. Clone values repo and live `stage/<env>` branch.
+2. Clone or download the app chart.
+3. Render Helm once per target cluster.
+4. Write output to app/cluster-specific manifest files.
+5. Commit to `prep/<env>/<app>`.
+6. Open a PR into `stage/<env>`.
+7. Merge automatically if configured, otherwise wait.
+8. Run `argocd-update` for the matching Argo CD Application.
+
+**The ADR Context**
+
+The ADR’s core decisions are visible in the current code:
+
+| ADR idea | Current implementation |
+|---|---|
+| Repos should opt into platform management through discovery | Parent discovery is topic-driven, summarized in argo-system-deployments/README.md |
+| Monorepo child apps should each get independent deployment and promotion pipelines | `normalizeApps` expands top-level `apps:` into one app loop in scm-app-of-apps-helm-chart/templates/_helpers.tpl |
+| Kargo should have a Project per child app | SCM passes `kargo.project.name` per app in kargo-appset.yaml |
+| Argo CD should deploy hydrated manifests from `stage/<env>` | Workload ApplicationSets target `stage/<env>` in microservice-argocd-appset.yaml |
+| Manifests should be app and cluster-specific | Kargo writes `<app>/<cluster>.manifest.yaml` in v1-promotionTasks.yaml |
+| Values should layer repo defaults, app defaults, env values, and cluster values | The `helm-template` step layers common, app common, env, app env, cluster, and app cluster values in v1-promotionTasks.yaml |
+
+One notable difference: the ADR proposed `repo.layout: monorepo`, but the chart examples and helper logic now use the presence of `apps:` as the practical switch. So the ADR is directionally accurate, but the repo has moved to a cleaner current interface.
+
+**How It Knows What To Deploy**
+
+The main inputs are:
+
+| Input | Drives |
+|---|---|
+| GitHub discovery topic | Whether the repo gets a parent Argo CD Application |
+| `values/config.yaml` | Apps, environments, Kargo config, feature flags |
+| `apps[].image` | Which Docker image each app’s Kargo pipeline watches |
+| `apps[].chart` | Direct upstream chart subscription |
+| `apps[].git.path` | In-repo wrapper chart subscription |
+| Argo CD cluster secret labels | Which clusters receive which apps |
+| `features.disableRepoNamePrefix` | Whether workload Application names drop `{git.name}-` |
+| `installWave` | Argo CD RollingSync order for bootstrapping apps |
+
+Important naming rule: **workload Application names may drop the repo prefix, but Kargo project names stay prefixed**. That is intentional so shared Kargo namespaces do not collide. The helper logic is in scm-app-of-apps-helm-chart/templates/_helpers.tpl and scm-app-of-apps-helm-chart/templates/_helpers.tpl.
+
+**Automatic vs Human**
+
+| Automatic | Human |
+|---|---|
+| Repo discovery creates the parent Argo CD app once the repo is labeled |
+| SCM chart creates AppProject, workload ApplicationSets, and Kargo ApplicationSets |
+| Kargo detects new freight from images, charts, git commits, and values files |
+| Kargo renders manifests and opens PRs |
+| Kargo can auto-merge PRs when configured |
+| Argo CD syncs the rendered manifest after Kargo authorizes the stage |
+| Human adds or changes `values/config.yaml` |
+| Human chooses app list, images, namespaces, stage policy |
+| Human may need to merge promotion PRs when auto-merge is disabled |
+| Human handles unusual AppProject permissions and migration cutovers |
+
+**One-Slide Summary**
+
+`scm-app-of-apps-helm-chart` is the repo bootstrap chart. It reads `values/config.yaml`, turns each app into Argo CD workload Applications, and installs one Kargo pipeline per app.
+
+`kargo-pipeline-helm-chart` is the promotion chart. It watches the app’s inputs, renders manifests per environment and cluster, commits them to `stage/<env>`, then tells Argo CD to sync the matching Application.
+
+The key mental model is: **Kargo renders and promotes, Argo CD deploys, and the stage branch is the contract between them.**
+
+Created 4 todos
